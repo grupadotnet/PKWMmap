@@ -1,0 +1,168 @@
+package pkwmmap.ui.map
+
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import pkwmmap.data.repository.OsmMapSource
+import pkwmmap.domain.map.OsmBuildingDetector
+import pkwmmap.domain.map.OsmMapParser
+import pkwmmap.domain.model.GeoPoint
+import pkwmmap.domain.model.LocationSourceMode
+import pkwmmap.domain.model.MapDisplayMode
+import pkwmmap.domain.model.OsmBuilding
+import pkwmmap.domain.model.OsmMapData
+import pkwmmap.platform.location.LocationTracker
+
+data class CampusMapUiState(
+    val isLoading: Boolean = true,
+    val errorMessage: String? = null,
+    val mapData: OsmMapData? = null,
+    val userLocation: GeoPoint = DEFAULT_CAMPUS_OUTDOOR_LOCATION,
+    val locationSource: LocationSourceMode = LocationSourceMode.SIMULATED,
+    val hasLocationPermission: Boolean = false,
+    val mapMode: MapDisplayMode = MapDisplayMode.OutdoorOsm
+) {
+    val quickJumpBuildings: List<OsmBuilding>
+        get() =
+            mapData
+                ?.buildings
+                .orEmpty()
+                .filter { !it.isElevatedOnly && !it.name.isNullOrBlank() }
+                .sortedWith(
+                    compareBy<OsmBuilding> { it.campusCode == null }
+                        .thenBy { it.campusCode ?: it.displayName }
+                )
+
+    companion object {
+        // Outdoor campus walkway near Bud. A & Bud. B in map.osm
+        val DEFAULT_CAMPUS_OUTDOOR_LOCATION = GeoPoint(lat = 50.07535, lon = 19.99690)
+    }
+}
+
+/**
+ * State controller loading `map.osm` and switching between [MapDisplayMode.OutdoorOsm]
+ * and [MapDisplayMode.IndoorBuildingPlan] whenever the user's position enters an OSM building.
+ */
+class CampusMapController(
+    private val mapSource: OsmMapSource,
+    private val locationTracker: LocationTracker,
+    private val scope: CoroutineScope,
+    private val parseDispatcher: CoroutineDispatcher = Dispatchers.Default
+) {
+    private val _uiState =
+        MutableStateFlow(
+            CampusMapUiState(hasLocationPermission = locationTracker.hasLocationPermission())
+        )
+    val uiState: StateFlow<CampusMapUiState> = _uiState.asStateFlow()
+
+    private var gpsJob: Job? = null
+
+    fun initialize() {
+        if (_uiState.value.mapData != null) return
+        scope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                val xml = mapSource.loadOsmXml()
+                withContext(parseDispatcher) {
+                    OsmMapParser.parse(xml)
+                }
+            }.onSuccess { parsed ->
+                _uiState.update { current ->
+                    val mode = OsmBuildingDetector.resolveMapMode(current.userLocation, parsed.buildings)
+                    current.copy(
+                        isLoading = false,
+                        mapData = parsed,
+                        mapMode = mode
+                    )
+                }
+            }.onFailure { error ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = error.message ?: "Nie udało się wczytać mapy OSM"
+                    )
+                }
+            }
+        }
+    }
+
+    fun onLocationPermissionResult(granted: Boolean) {
+        _uiState.update { it.copy(hasLocationPermission = granted) }
+        if (granted && _uiState.value.locationSource == LocationSourceMode.GPS) {
+            startGpsTracking()
+        }
+    }
+
+    fun setLocationSource(source: LocationSourceMode) {
+        _uiState.update { it.copy(locationSource = source) }
+        when (source) {
+            LocationSourceMode.SIMULATED -> stopGpsTracking()
+            LocationSourceMode.GPS -> {
+                val permitted = locationTracker.hasLocationPermission()
+                _uiState.update { it.copy(hasLocationPermission = permitted) }
+                if (permitted) {
+                    startGpsTracking()
+                }
+            }
+        }
+    }
+
+    fun updateSimulatedLocation(point: GeoPoint) {
+        _uiState.update { current ->
+            val buildings = current.mapData?.buildings.orEmpty()
+            current.copy(
+                locationSource = LocationSourceMode.SIMULATED,
+                userLocation = point,
+                mapMode = OsmBuildingDetector.resolveMapMode(point, buildings)
+            )
+        }
+        stopGpsTracking()
+    }
+
+    fun enterBuildingForPreview(building: OsmBuilding) {
+        updateSimulatedLocation(building.centroid)
+    }
+
+    fun stepOutsideActiveBuilding() {
+        val current = _uiState.value
+        val activeMode = current.mapMode
+        if (activeMode is MapDisplayMode.IndoorBuildingPlan) {
+            val buildings = current.mapData?.buildings.orEmpty()
+            val outsidePoint = OsmBuildingDetector.pointJustOutside(activeMode.building, buildings)
+            updateSimulatedLocation(outsidePoint)
+        }
+    }
+
+    fun updateGpsLocation(point: GeoPoint) {
+        _uiState.update { current ->
+            if (current.locationSource != LocationSourceMode.GPS) return@update current
+            val buildings = current.mapData?.buildings.orEmpty()
+            current.copy(
+                userLocation = point,
+                mapMode = OsmBuildingDetector.resolveMapMode(point, buildings)
+            )
+        }
+    }
+
+    private fun startGpsTracking() {
+        if (gpsJob?.isActive == true) return
+        gpsJob =
+            scope.launch {
+                locationTracker.observeLocations().collect { point ->
+                    updateGpsLocation(point)
+                }
+            }
+    }
+
+    private fun stopGpsTracking() {
+        gpsJob?.cancel()
+        gpsJob = null
+    }
+}
